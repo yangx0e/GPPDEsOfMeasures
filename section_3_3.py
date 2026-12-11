@@ -1,10 +1,11 @@
 """Section 3.3. A displacement-monotone MFG in two dimensions."""
 
 # %% Parameters
-import json
+
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import NamedTuple
+import json
 
 import jax
 import jax.numpy as jnp
@@ -25,7 +26,7 @@ cfg = SimpleNamespace(
     running=0.002,        # Multiplier of the running cost F.
     terminal=0.03,        # Multiplier of the terminal cost G.
 
-    # GP collocation
+    # GP approximation
     Nm=16384,             # Number of collocation measures.
     Nx=41,                # Collocation points per spatial coordinate, including endpoints.
     radius=4.0,           # Half-width of the square computational domain.
@@ -38,6 +39,8 @@ cfg = SimpleNamespace(
     seed=2026110301,      # Seed for the collocation centers and component counts.
     sigma_seed=3026110308,  # Independent seed for the collocation standard deviations.
     batch_size=8,         # Measures processed together when evaluating quadrature.
+
+    # Backward integration of the collocation ODEs
     rtol=1.0e-8,          # Relative tolerance for DOP853.
     atol=1.0e-10,         # Absolute tolerance for DOP853.
 
@@ -62,15 +65,37 @@ output = Path("outputs/section33")
 
 # %% Spatial grids and probability measures
 def square_grid(line):
-    """Return the Cartesian product of a length-n vector with itself, shape (n, n, 2)."""
+    """Form a square grid with the second coordinate varying fastest.
+
+    Parameters
+    ----------
+    line : array_like, shape (n,)
+        Coordinates along either axis.
+
+    Returns
+    -------
+    x : jax.Array, shape (n, n, 2)
+        Entry x[i, j] is (line[i], line[j]).
+    """
     return jnp.stack(jnp.meshgrid(line, line, indexing="ij"), axis=-1)
 
 
 def comparison_grid(cfg):
-    """Return all FD centers, indices inside the test interval, and the selected centers.
+    """Select the finite difference cell centers used for comparison.
 
-    For the paper these vectors have lengths 512, 256 and 256. Both the error
-    calculation and the figure use the same central square of cell centers.
+    Parameters
+    ----------
+    cfg : SimpleNamespace
+        Domain radius, number of cells and radius of the test square.
+
+    Returns
+    -------
+    line : jax.Array, shape (Nx_FD,)
+        All cell centers along one coordinate.
+    indices : jax.Array, shape (Nx_test,)
+        Indices of the centers in the test interval.
+    test_line : jax.Array, shape (Nx_test,)
+        Selected centers used by both solvers, without interpolation.
     """
     h = 2 * cfg.radius / cfg.Nx_FD
     line = -cfg.radius + (jnp.arange(cfg.Nx_FD) + 0.5) * h
@@ -79,11 +104,26 @@ def comparison_grid(cfg):
 
 
 def sample_measure_coeffs(N, seed, cfg, collocation=False):
-    """Sample N Gaussian mixtures using the paper's original random stream.
+    """Sample the coefficients of N Gaussian mixtures on the plane.
 
-    Each row describes one measure. centers has shape (N, C, 2), weights
-    (N, C) and sigma (N,), where C is the maximum component count. Unused
-    centers have zero weight. Components of a measure share the same sigma.
+    Parameters
+    ----------
+    N : int
+        Number of independent measures.
+    seed : int
+        Seed for component counts and centers.
+    cfg : SimpleNamespace
+        Maximum component count C, seed for the collocation standard
+        deviations and standard deviation of the test components.
+    collocation : bool, optional
+        Use the collocation distribution instead of the test distribution.
+
+    Returns
+    -------
+    measures : dict
+        Row i describes one measure. The arrays centers, weights and sigma
+        have shapes (N, C, 2), (N, C) and (N,). Active components have equal
+        weights and share one standard deviation. Unused entries have zero weight.
     """
     rng = np.random.default_rng(seed)
     centers = np.zeros((N, cfg.max_components, 2))
@@ -105,7 +145,20 @@ def sample_measure_coeffs(N, seed, cfg, collocation=False):
 
 
 def density(measure, x):
-    """Evaluate one mixture at x (..., 2). Return its density, shape (...,)."""
+    """Evaluate the density of one Gaussian mixture.
+
+    Parameters
+    ----------
+    measure : dict
+        One mixture with centers (C, 2), weights (C,) and scalar sigma.
+    x : array_like, shape (..., 2)
+        Points in the plane.
+
+    Returns
+    -------
+    rho : jax.Array, shape (...)
+        Density at each point, without quadrature weights.
+    """
     delta = x[..., None, :] - measure["centers"]
     variance = measure["sigma"]**2
     components = jnp.exp(-jnp.sum(delta**2, axis=-1) / (2 * variance)) / (2 * jnp.pi * variance)
@@ -113,10 +166,19 @@ def density(measure, x):
 
 
 def prescribed_measures(cfg):
-    """Return mixture parameters for the central peak, two peaks and ring.
+    """Construct the three measures used in Figure 3.
 
-    Only the feature integrals use angular quadrature for the ring. Its
-    density on the FD and plotting grids is evaluated analytically below.
+    Parameters
+    ----------
+    cfg : SimpleNamespace
+        Number of angular nodes and standard deviation of each component.
+
+    Returns
+    -------
+    measures : dict
+        Centers (3, N_angles, 2), weights (3, N_angles) and sigma (3,)
+        for the central peak, two peaks and ring. Only the feature integrals
+        use the discrete ring. The density itself is evaluated analytically.
     """
     theta = 2 * jnp.pi * jnp.arange(cfg.N_angles) / cfg.N_angles
     centers = jnp.zeros((3, cfg.N_angles, 2))
@@ -128,7 +190,20 @@ def prescribed_measures(cfg):
 
 
 def prescribed_densities(x, sigma):
-    """Return the three figure densities, shape (3, ...), at x (..., 2)."""
+    """Evaluate the three densities in Figure 3, including the continuous ring.
+
+    Parameters
+    ----------
+    x : array_like, shape (..., 2)
+        Points in the plane.
+    sigma : float
+        Common standard deviation of the Gaussian components.
+
+    Returns
+    -------
+    rho : jax.Array, shape (3, ...)
+        Densities of the central peak, two peaks and ring, in that order.
+    """
     variance = sigma**2
     r = jnp.linalg.norm(x, axis=-1)
     central = jnp.exp(-r**2 / (2 * variance))
@@ -140,57 +215,111 @@ def prescribed_densities(x, sigma):
     return jnp.stack((central, pair, ring)) / (2 * jnp.pi * variance)
 
 
-# %% Game costs and measure features
+# %% The game and the master equation
 class DisplacementMFG:
-    """Costs and feature functions for the two-dimensional master equation."""
+    """Define the costs, measure features and master equation on the plane.
+
+    Parameters
+    ----------
+    cfg : SimpleNamespace
+        Diffusion and cost coefficients, Fourier frequencies and quadrature order.
+    """
 
     def __init__(self, cfg):
         """Cache the frequencies, feature scales and standard normal quadrature rule."""
         self.nu, self.running, self.terminal = cfg.nu, cfg.running, cfg.terminal
+        # The last three features are g_l / scale_l. All preceding features
+        # are cosine and sine pairs, so M = 2 * len(omega) + len(scale).
         self.scale = jnp.array([2., 4., 4.])
         indices = square_grid(jnp.arange(-cfg.max_freq, cfg.max_freq + 1)).reshape(-1, 2)
         # Use one of each pair +/- omega. Each frequency contributes cos then sin.
         self.omega = 0.5 * indices[(indices[:, 0] > 0) |
                                    ((indices[:, 0] == 0) & (indices[:, 1] > 0))]
+        # For a standard normal in each coordinate, y = sqrt(2) * node.
+        # The two factors of 1 / sqrt(pi) give the weight 1 / pi.
         nodes, weights = hermgauss(cfg.N_quad)
         self.nodes = jnp.sqrt(2.) * square_grid(nodes).reshape(-1, 2)
         self.weights = jnp.outer(weights, weights).ravel() / jnp.pi
 
     def potential(self, d):
-        """Return phi(x-y) for displacements d (..., 2), with output shape (...,)."""
+        """Evaluate the interaction potential in the running cost.
+
+        Parameters
+        ----------
+        d : array_like, shape (..., 2)
+            Displacements x - y.
+
+        Returns
+        -------
+        phi : jax.Array, shape (...)
+            Interaction at each displacement.
+        """
         return jnp.sqrt(0.04 + jnp.sum(d**2, axis=-1)) - 0.2
 
     def g(self, x):
-        """Return g, its gradient and Laplacian at x (..., 2).
+        """Evaluate the functions in the terminal cost and their spatial derivatives.
 
-        Shapes are (..., 3), (..., 3, 2) and (..., 3). The last three
-        feature functions are the components of g divided by self.scale.
+        Parameters
+        ----------
+        x : array_like, shape (..., 2)
+            Points in the plane.
+
+        Returns
+        -------
+        g : jax.Array, shape (..., 3)
+            Values of the three functions.
+        grad : jax.Array, shape (..., 3, 2)
+            Spatial gradient of each function.
+        lap : jax.Array, shape (..., 3)
+            Spatial Laplacian of each function.
         """
         a, b = x[..., 0], x[..., 1]
         zero = jnp.zeros_like(a)
-        g = jnp.stack(((1 + b)**2, 2 * (jnp.logaddexp(2*a, -2*a) - jnp.log(2.)),
+        g = jnp.stack(((1 + b)**2, 2 * (jnp.logaddexp(2 * a, -2 * a) - jnp.log(2.)),
                        2 * b**2), axis=-1)
-        grad = jnp.stack((jnp.stack((zero, 2*(1+b)), axis=-1),
-                          jnp.stack((4*jnp.tanh(2*a), zero), axis=-1),
-                          jnp.stack((zero, 4*b), axis=-1)), axis=-2)
-        lap = jnp.stack((zero + 2, 8 * (1 - jnp.tanh(2*a)**2), zero + 4), axis=-1)
+        grad = jnp.stack((jnp.stack((zero, 2 * (1 + b)), axis=-1),
+                          jnp.stack((4 * jnp.tanh(2 * a), zero), axis=-1),
+                          jnp.stack((zero, 4 * b), axis=-1)), axis=-2)
+        lap = jnp.stack((zero + 2, 8 * (1 - jnp.tanh(2 * a)**2), zero + 4), axis=-1)
         return g, grad, lap
 
     def quadrature(self, measure):
-        """Return nodes (Q, 2) and weights (Q,) for integration against one mixture.
+        """Construct Gauss-Hermite quadrature for one mixture.
 
-        Q = C * N_quad**2. The weights already include the mixture probabilities.
+        Parameters
+        ----------
+        measure : dict
+            One mixture with centers (C, 2), weights (C,) and scalar sigma.
+
+        Returns
+        -------
+        y : jax.Array, shape (Q, 2)
+            Nodes, with Q = C * N_quad**2, ordered by component.
+        weights : jax.Array, shape (Q,)
+            Quadrature weights including the mixture probabilities. Their sum is one.
         """
         y = measure["centers"][:, None, :] + measure["sigma"] * self.nodes
         weights = measure["weights"][:, None] * self.weights
         return y.reshape(-1, 2), weights.ravel()
 
     def encode(self, measure):
-        """Return z = int psi dm and int Delta psi dm, each of length M.
+        """Integrate the feature functions and their Laplacians against one measure.
 
-        For a Gaussian component, E[exp(i omega.y)] is its phase at the
-        center times exp(-sigma^2 |omega|^2 / 2). Only g needs quadrature.
+        Parameters
+        ----------
+        measure : dict
+            One mixture with centers (C, 2), weights (C,) and scalar sigma.
+
+        Returns
+        -------
+        z : jax.Array, shape (M,)
+            Integrals of the feature functions, ordered as cosine and sine pairs
+            followed by the scaled integrals of g.
+        int_lap_psi : jax.Array, shape (M,)
+            Integrals of their Laplacians in the same order.
         """
+        # For each Gaussian, E[exp(i omega.y)] is exp(i omega.center)
+        # times exp(-sigma^2 |omega|^2 / 2). Only g needs quadrature.
         phase = measure["centers"] @ self.omega.T
         omega2 = jnp.sum(self.omega**2, axis=1)
         amplitude = jnp.exp(-0.5 * measure["sigma"]**2 * omega2)
@@ -200,11 +329,23 @@ class DisplacementMFG:
         y, weights = self.quadrature(measure)
         g, _, lap_g = self.g(y)
         z = jnp.concatenate((trig, (weights @ g) / self.scale))
-        int_lap = jnp.concatenate((-jnp.repeat(omega2, 2) * trig, (weights @ lap_g) / self.scale))
-        return z, int_lap
+        # Each frequency contributes [cos, sin], both with eigenvalue -|omega|^2.
+        int_lap_psi = jnp.concatenate((-jnp.repeat(omega2, 2) * trig, (weights @ lap_g) / self.scale))
+        return z, int_lap_psi
 
     def grad_psi(self, y):
-        """Return spatial gradients of all M feature functions, shape (..., M, 2)."""
+        """Differentiate the feature functions in the population state.
+
+        Parameters
+        ----------
+        y : array_like, shape (..., 2)
+            Population states.
+
+        Returns
+        -------
+        grad_psi : jax.Array, shape (..., M, 2)
+            Gradient of each feature function, in the same order as encode.
+        """
         phase = y @ self.omega.T
         trig = jnp.stack((-jnp.sin(phase), jnp.cos(phase)), axis=-1)
         grad = trig[..., None] * self.omega[:, None, :]
@@ -213,159 +354,405 @@ class DisplacementMFG:
                                 grad_g / self.scale[:, None]), axis=-2)
 
     def F(self, x, y, quad_weights):
-        """Evaluate the running cost at x (P, 2) using nodes y (Q, 2) and weights (Q,)."""
+        """Integrate the interaction potential against one measure.
+
+        Parameters
+        ----------
+        x : array_like, shape (P, 2)
+            Individual states.
+        y : array_like, shape (Q, 2)
+            Quadrature nodes for the population measure.
+        quad_weights : array_like, shape (Q,)
+            Weights returned by quadrature.
+
+        Returns
+        -------
+        F : jax.Array, shape (P,)
+            Running cost at each state.
+        """
         return self.running * (self.potential(x[:, None] - y[None, :]) @ quad_weights)
 
     def G(self, x, int_g):
-        """Evaluate G at x (P, 2) for one or more integrals of g (..., 3). Return (..., P)."""
+        """Evaluate the terminal cost at the given states.
+
+        Parameters
+        ----------
+        x : array_like, shape (P, 2)
+            Individual states.
+        int_g : array_like, shape (..., 3)
+            Integrals of the three unscaled functions g against each measure.
+
+        Returns
+        -------
+        G : jax.Array, shape (..., P)
+            Terminal cost for each measure and state.
+        """
         return self.terminal * (int_g @ self.g(x)[0].T)
 
+    def rhs(self, u, F):
+        """Evaluate the master equation at the collocation points.
 
-# %% GP reconstruction and the master equation
+        Parameters
+        ----------
+        u : Ut
+            GP posterior mean reconstructed from the current solution values.
+        F : array_like, shape (Nm, P)
+            Running costs at the collocation points, where P = Nx**2.
+
+        Returns
+        -------
+        dY : jax.Array, shape (Nm * P,)
+            Time derivatives ordered by measure and then by state.
+        """
+        # All three terms use the same spatial coefficients at each measure.
+        grad, lap, transport = u.spatial_terms()
+        dY = 0.5 * jnp.sum(grad**2, axis=0) - self.nu * lap
+
+        # The two measure integrals equal grad_z gamma_t(x, z_i) dot w_i(t).
+        # w_i = int [grad psi(y) grad_x U(t,y,m_i) - nu Delta psi(y)] m_i(dy).
+        transport_diffusion_direction = transport - self.nu * u.int_lap_psi_m  # (Nm, M)
+        dY += u.Dz(transport_diffusion_direction)
+        dY -= F
+        return dY.ravel()
+
+
+# %% GP approximation at a fixed time
 def kernel_matrix(x, y, length):
-    """Gaussian kernel, shape (N, P), for row vectors x (N, d), y (P, d)."""
+    """Evaluate the Gaussian kernel on all pairs of inputs.
+
+    Parameters
+    ----------
+    x, y : array_like, shapes (N, d) and (P, d)
+        Two sets of states or measure feature vectors.
+    length : float
+        Kernel length scale.
+
+    Returns
+    -------
+    K : jax.Array, shape (N, P)
+        Entry (i, j) is the covariance between x[i] and y[j].
+    """
     # The Gram identity avoids an (Nm, Nm, M) array on the measure grid.
-    distance2 = (jnp.sum(x*x, axis=1)[:, None] + jnp.sum(y*y, axis=1)[None, :]
+    distance2 = (jnp.sum(x * x, axis=1)[:, None] + jnp.sum(y * y, axis=1)[None, :]
                  - 2 * (x @ y.T))
     return jnp.exp(-0.5 * distance2 / length**2)
 
 
-class Ut(NamedTuple):
-    """Fixed GP matrices. Passing them to jit as arrays avoids embedding large constants.
+@jax.tree_util.register_pytree_node_class
+class Ut:
+    """Represent the GP approximation of the value function at a fixed time.
 
-    Let P = Nx**2. Coefficients C are stored in the two eigenbases, so
-    the coefficients multiplying the original kernels are Q_m @ C @ Q_x.T.
+    Each row corresponds to one measure. The P = Nx**2 columns correspond
+    to the spatial grid, with the second coordinate varying fastest.
+
+    Parameters
+    ----------
+    line : array_like, shape (Nx,)
+        Collocation coordinates along either spatial axis.
+    measures : dict
+        One row of mixture coefficients per collocation measure.
+    model : DisplacementMFG
+        Feature functions and quadrature rule.
+    cfg : SimpleNamespace
+        Kernel lengths, diagonal regularization and quadrature batch size.
     """
-    z: jax.Array
-    K_m: jax.Array
-    Q_m: jax.Array
-    Q_x: jax.Array
-    lambda_m: jax.Array
-    lambda_x: jax.Array
-    denominator: jax.Array
-    grad_Kx: jax.Array
-    lap_Kx: jax.Array
-    int_grad_psi_grad_Kx: jax.Array
-    int_lap_psi: jax.Array
-    F: jax.Array
-    ell_m: float
-    ell_x: float
-    nu: float
-    line: jax.Array
 
-    @classmethod
-    def build(cls, model, measures, cfg):
-        """Precompute the time-independent matrices for Nm collocation measures."""
-        line = jnp.linspace(-cfg.radius, cfg.radius, cfg.Nx)
-        x = square_grid(line).reshape(-1, 2)
-        z, int_lap_psi = vmap(model.encode)(measures)  # (Nm, M) each
-        K_m = kernel_matrix(z, z, cfg.ell_m)
-        K_x = kernel_matrix(x, x, cfg.ell_x)
-        lambda_m, Q_m = jnp.linalg.eigh(K_m)
-        lambda_x, Q_x = jnp.linalg.eigh(K_x)
-        denominator = lambda_m[:, None] * lambda_x[None, :] + cfg.nugget
-        if float(denominator.min()) <= 0:
+    def __init__(self, line, measures, model, cfg):
+        self.model = model
+        self.line = jnp.asarray(line)
+        self.x = square_grid(self.line).reshape(-1, 2)  # (P, 2)
+        self.ell_m, self.ell_x = cfg.ell_m, cfg.ell_x
+        self.z, self.int_lap_psi_m = vmap(model.encode)(measures)  # (Nm, M) each
+
+        self.K_m = kernel_matrix(self.z, self.z, self.ell_m)
+        K_x = kernel_matrix(self.x, self.x, self.ell_x)
+        self.lambda_m, self.Q_m = jnp.linalg.eigh(self.K_m)
+        self.lambda_x, self.Q_x = jnp.linalg.eigh(K_x)
+        # The denominator for B[i,a] is lambda_m[i] * lambda_x[a] + nugget.
+        self.denominator = self.lambda_m[:, None] * self.lambda_x[None, :] + cfg.nugget
+        if float(self.denominator.min()) <= 0:
             raise ValueError("The regularized kernel must be positive definite.")
 
-        # Derivatives in the first spatial argument, in the spatial eigenbasis.
-        delta = x[:, None, :] - x[None, :, :]
-        grad_Kx = (-jnp.moveaxis(delta, -1, 0) * K_x / cfg.ell_x**2) @ Q_x
-        lap_Kx = (K_x * (jnp.sum(delta**2, axis=-1) / cfg.ell_x**4 - 2 / cfg.ell_x**2)) @ Q_x
+        # Differentiate the first spatial argument and multiply by Q_x once.
+        # grad k_x = -(x - x') k_x / ell_x^2, shape (2, P, P) on the grid.
+        # Delta k_x = (|x - x'|^2 / ell_x^4 - 2 / ell_x^2) k_x, shape (P, P).
+        delta = self.x[:, None, :] - self.x[None, :, :]
+        self.grad_K_x = (-jnp.moveaxis(delta, -1, 0) * K_x / self.ell_x**2) @ self.Q_x
+        self.lap_K_x = (K_x * (jnp.sum(delta**2, axis=-1) / self.ell_x**4
+                               - 2 / self.ell_x**2)) @ self.Q_x
 
-        def integrate(measure):
-            # H[l,j] = int grad psi_l(y) . grad k_x(y,x_j) m(dy).
-            # Separate the two coordinates of k_x on the Cartesian grid.
-            y, weights = model.quadrature(measure)
-            d = jnp.moveaxis(y, 1, 0)[..., None] - line  # (2, Q, Nx)
-            K = jnp.exp(-0.5 * (d / cfg.ell_x)**2)
-            dK = -d * K / cfg.ell_x**2
-            grad = weights[:, None, None] * model.grad_psi(y)
-            H = (jnp.einsum("ql,qa,qb->lab", grad[..., 0], dK[0], K[1])
-                 + jnp.einsum("ql,qa,qb->lab", grad[..., 1], K[0], dK[1]))
-            return H.reshape(z.shape[1], len(x)) @ Q_x, model.F(x, y, weights)
+        # Integrate before time stepping. Process only a few measures together
+        # to limit temporary storage for the quadrature nodes and derivatives.
+        self.int_grad_psi_grad_K_x = lax.map(
+            self.integrate_spatial_kernel, measures, batch_size=cfg.batch_size
+        )  # (Nm, M, P)
+        self.B = None
 
-        # Bound temporary storage for the quadrature. H has shape (Nm, M, P).
-        H, F = lax.map(integrate, measures, batch_size=cfg.batch_size)
-        return cls(z, K_m, Q_m, Q_x, lambda_m, lambda_x, denominator, grad_Kx,
-                   lap_Kx, H, int_lap_psi, F, cfg.ell_m, cfg.ell_x, cfg.nu, line)
+    # Pass the large arrays to jit as arguments rather than compiled constants.
+    def tree_flatten(self):
+        """Separate the numerical arrays from the fixed model for JAX."""
+        arrays = {name: value for name, value in vars(self).items() if name != "model"}
+        return (arrays,), self.model
 
-    def compute_coefficients(self, Y):
-        """Map collocation values Y (Nm, P) to coefficients C (Nm, P) in the eigenbases."""
-        Y = Y.reshape(self.denominator.shape)
+    @classmethod
+    def tree_unflatten(cls, model, children):
+        """Restore the GP from its arrays without repeating the eigendecompositions."""
+        gp = cls.__new__(cls)
+        gp.model = model
+        vars(gp).update(children[0])
+        return gp
+
+    def integrate_spatial_kernel(self, m):
+        """Compute the fixed integrals used in the transport term.
+
+        Parameters
+        ----------
+        m : dict
+            Centers (C, 2), weights (C,) and scalar sigma of one measure.
+
+        Returns
+        -------
+        jax.Array, shape (M, P)
+            H @ Q_x, where H[l,a] integrates grad psi_l(y) dot grad k_x(y,x_a)
+            against m. Columns are expressed in the spatial eigenbasis.
+        """
+        y, quad_weights = self.model.quadrature(m)
+        # The two-dimensional kernel is a product of two one-dimensional kernels.
+        # K[d,q,a] and dK[d,q,a] use coordinate d of node y_q and grid point a.
+        delta = jnp.moveaxis(y, 1, 0)[..., None] - self.line  # (2, Q, Nx)
+        K = jnp.exp(-0.5 * (delta / self.ell_x)**2)
+        dK = -delta * K / self.ell_x**2
+        grad = quad_weights[:, None, None] * self.model.grad_psi(y)  # (Q, M, 2)
+        # Sum over quadrature nodes q, retaining feature l and grid indices a,b.
+        H = (jnp.einsum("ql,qa,qb->lab", grad[..., 0], dK[0], K[1])
+             + jnp.einsum("ql,qa,qb->lab", grad[..., 1], K[0], dK[1]))
+        return H.reshape(self.z.shape[1], len(self.x)) @ self.Q_x
+
+    def compute_eigenbasis_coefficients(self, Y):
+        """Solve the diagonal GP system in the two eigenbases.
+
+        Parameters
+        ----------
+        Y : array_like, shape (Nm * P,) or (Nm, P)
+            Solution values at one time, ordered by measure and then by state.
+
+        Returns
+        -------
+        B : jax.Array, shape (Nm, P)
+            Coefficients in the eigenbases, with alpha = Q_m @ B @ Q_x.T.
+        """
+        Y = jnp.reshape(Y, self.denominator.shape)
         return (self.Q_m.T @ Y @ self.Q_x) / self.denominator
 
-    def evaluate(self, C, z_test, line):
-        """Evaluate the GP on a square grid for each test feature vector.
+    def compute_coefficients(self, Y):
+        """Recover the coefficients multiplying the original kernels.
 
-        C has shape (Nm, P), z_test (N_test, M), and line (n,). Return
-        (N_test, n, n). Separability avoids a large (n**2, P) kernel matrix.
+        Parameters
+        ----------
+        Y : array_like, shape (Nm * P,) or (Nm, P)
+            Solution values at one time.
+
+        Returns
+        -------
+        alpha : jax.Array, shape (Nm, P)
+            Kernel coefficients satisfying K_m @ alpha @ K_x.T + nugget * alpha = Y.
         """
-        K_m = kernel_matrix(z_test, self.z, self.ell_m)
-        weights = ((K_m @ self.Q_m) @ C) @ self.Q_x.T
-        K = kernel_matrix(line[:, None], self.line[:, None], self.ell_x)
-        return K @ weights.reshape(len(z_test), len(self.line), len(self.line)) @ K.T
+        return self.update(Y).alpha
 
-    def Dz(self, direction, C):
-        """Differentiate in one feature direction per measure at the collocation points.
+    @property
+    def alpha(self):
+        """Return the original kernel coefficients (Nm, P) only when requested."""
+        return self.Q_m @ self.B @ self.Q_x.T
 
-        direction has shape (Nm, M). For row i, differentiate the first
-        argument of k_m(z_i,z_j) along direction[i]. Return (Nm, P).
+    def update(self, Y):
+        """Construct the GP posterior mean at one time.
+
+        Parameters
+        ----------
+        Y : array_like, shape (Nm * P,) or (Nm, P)
+            Current values at the collocation points.
+
+        Returns
+        -------
+        Ut
+            A new approximation sharing the fixed matrices.
         """
-        p = direction @ self.z.T - jnp.sum(direction * self.z, axis=1, keepdims=True)
-        Dv_Km = self.K_m * (p / self.ell_m**2)
-        weights_x = (self.Q_m @ (C * self.lambda_x)) @ self.Q_x.T
-        return Dv_Km @ weights_x
+        # Keep B for differentiation so we need not form alpha at every ODE step.
+        u = copy(self)
+        u.B = self.compute_eigenbasis_coefficients(Y)
+        return u
 
-    def rhs(self, Y):
-        """Evaluate dY/dt at the collocation pairs. Input and output have length Nm * P."""
-        C = self.compute_coefficients(Y)
-        # B[i,:] represents the spatial GP at m_i in the spatial eigenbasis.
-        B = self.Q_m @ (self.lambda_m[:, None] * C)
-        grad = B @ self.grad_Kx.transpose(0, 2, 1)  # (2, Nm, P)
-        lap = B @ self.lap_Kx.T
-        # v_i = int (grad psi . grad_x U - nu Delta psi) dm_i, shape (Nm, M).
-        transport = jnp.einsum("ip,ilp->il", B, self.int_grad_psi_grad_Kx)
-        direction = transport - self.nu * self.int_lap_psi
-        return (0.5 * jnp.sum(grad**2, axis=0) - self.nu * lap
-                + self.Dz(direction, C) - self.F).ravel()
+    def evaluate(self, x, m):
+        """Evaluate the posterior mean for every query measure and state.
+
+        Parameters
+        ----------
+        x : array_like, shape (2,) or (Nx_test, 2)
+            One state or a list of states.
+        m : dict
+            Mixture coefficients of one measure or a batch with a leading test axis.
+
+        Returns
+        -------
+        values : jax.Array
+            Shape (N_test, Nx_test) for batched inputs. A single measure or state
+            removes the corresponding axis. Two single inputs give a scalar.
+        """
+        single_measure = jnp.ndim(m["sigma"]) == 0
+        if single_measure:
+            m = jax.tree_util.tree_map(lambda a: jnp.expand_dims(a, 0), m)
+        z, _ = vmap(self.model.encode)(m)
+        K_m = kernel_matrix(z, self.z, self.ell_m)
+        K_x = kernel_matrix(jnp.atleast_2d(x), self.x, self.ell_x)
+        values = (K_m @ self.Q_m) @ self.B @ (K_x @ self.Q_x).T
+        if single_measure:
+            return values.reshape(jnp.shape(x)[:-1])
+        return values.reshape((len(z),) + jnp.shape(x)[:-1])
+
+    def evaluate_grid(self, line, z):
+        """Evaluate the posterior mean on a square grid without forming its full kernel.
+
+        Parameters
+        ----------
+        line : array_like, shape (n,)
+            Query coordinates along either axis.
+        z : array_like, shape (N_test, M)
+            Feature vectors computed once for all comparison times.
+
+        Returns
+        -------
+        values : jax.Array, shape (N_test, n, n)
+            One square array of GP values per measure.
+        """
+        K_m = kernel_matrix(z, self.z, self.ell_m)
+        weights = ((K_m @ self.Q_m) @ self.B) @ self.Q_x.T  # (N_test, P)
+        K = kernel_matrix(line[:, None], self.line[:, None], self.ell_x)  # (n, Nx)
+        # Apply the one-dimensional kernel along each coordinate.
+        return K @ weights.reshape(len(z), len(self.line), len(self.line)) @ K.T
+
+    def Dv_Km(self, v):
+        """Differentiate the measure kernel in its first argument along v.
+
+        Parameters
+        ----------
+        v : array_like, shape (Nm, M)
+            Row i gives the direction at z_i.
+
+        Returns
+        -------
+        jax.Array, shape (Nm, Nm)
+            Entry (i, j) is k_m(z_i,z_j) times v_i dot (z_j - z_i) / ell_m^2.
+        """
+        vz = jnp.sum(v * self.z, axis=1, keepdims=True)  # (Nm, 1)
+        return self.K_m * ((v @ self.z.T - vz) / self.ell_m**2)
+
+    def Dz(self, v):
+        """Differentiate the posterior mean along one feature direction per measure.
+
+        Parameters
+        ----------
+        v : array_like, shape (Nm, M)
+            Direction at each collocation measure.
+
+        Returns
+        -------
+        jax.Array, shape (Nm, P)
+            Entry (i, a) is the feature gradient at (x_a, m_i) dotted with v[i].
+        """
+        # alpha @ K_x.T = Q_m @ B @ Lambda_x @ Q_x.T, shape (Nm, P).
+        weights_x = (self.Q_m @ (self.B * self.lambda_x)) @ self.Q_x.T
+        return self.Dv_Km(v) @ weights_x
+
+    def spatial_terms(self):
+        """Compute the spatial derivatives and the transport integral together.
+
+        Returns
+        -------
+        grad : jax.Array, shape (2, Nm, P)
+            Spatial gradient at the collocation points.
+        lap : jax.Array, shape (Nm, P)
+            Spatial Laplacian at the collocation points.
+        transport : jax.Array, shape (Nm, M)
+            Row i integrates grad psi(y) grad_x U(t,y,m_i) against m_i.
+        """
+        # K_m @ alpha = weights @ Q_x.T. The fixed matrices already include Q_x.
+        weights = self.Q_m @ (self.lambda_m[:, None] * self.B)  # (Nm, P)
+        grad = weights @ self.grad_K_x.transpose(0, 2, 1)
+        lap = weights @ self.lap_K_x.T
+        # Sum over spatial modes p for each measure i and feature l.
+        transport = jnp.einsum("ip,ilp->il", weights, self.int_grad_psi_grad_K_x)
+        return grad, lap, transport
 
 
+# %% GP solution at the comparison points
 def solve_master_equation():
-    """Integrate the collocation ODE and evaluate on FD centers without interpolation.
+    """Integrate the collocation values backward and evaluate the GP on the test set.
 
-    values has shape (N_times, N_test, n, n). Only the three plotted measures
-    need additional evaluations, all at time zero.
+    Returns
+    -------
+    dict
+        The keys times and line contain the comparison times and coordinates.
+        values has shape (N_times, N_test, Nx_test, Nx_test). The three surfaces
+        at time zero have shape (3, Nx_test, Nx_test) and are used only in Figure 3.
     """
-    model = DisplacementMFG(cfg)
+    mfg = DisplacementMFG(cfg)
+    line = jnp.linspace(-cfg.radius, cfg.radius, cfg.Nx)
     measures = sample_measure_coeffs(cfg.Nm, cfg.seed, cfg, collocation=True)
-    u = Ut.build(model, measures, cfg)
-    x = square_grid(u.line).reshape(-1, 2)
-    terminal = model.G(x, u.z[:, -3:] * model.scale)
-    rhs = jax.jit(Ut.rhs)
-    sol = solve_ivp(lambda t, Y: np.asarray(rhs(u, Y)), (cfg.T, 0.), np.asarray(terminal).ravel(),
-                    method="DOP853", t_eval=times[::-1], rtol=cfg.rtol, atol=cfg.atol)
+    gp = Ut(line, measures, mfg, cfg)
+
+    # Both costs are fixed. Undo the scaling of the last features to recover
+    # the integrals of g used in the terminal condition. F and G have shape (Nm, P).
+    def running_cost(m):
+        y, quad_weights = mfg.quadrature(m)
+        return mfg.F(gp.x, y, quad_weights)
+
+    F = lax.map(running_cost, measures, batch_size=cfg.batch_size)
+    int_g = gp.z[:, -len(mfg.scale):] * mfg.scale
+    Y_T = mfg.G(gp.x, int_g).ravel()
+
+    @jax.jit
+    def rhs(gp, Y, F):
+        return mfg.rhs(gp.update(Y), F)
+
+    sol = solve_ivp(lambda t, Y: np.asarray(rhs(gp, Y, F)), (cfg.T, 0.0),
+                    np.asarray(Y_T), method="DOP853", t_eval=times[::-1],
+                    rtol=cfg.rtol, atol=cfg.atol)
     if not sol.success:
         raise RuntimeError(sol.message)
 
+    # Evaluate directly at the finite difference cell centers. The test and
+    # figure measures do not change with time, so encode each measure once.
     _, _, line = comparison_grid(cfg)
     test = sample_measure_coeffs(cfg.N_test, cfg.test_seed, cfg)
-    z_test, _ = vmap(model.encode)(test)
-    z_plot, _ = vmap(model.encode)(prescribed_measures(cfg))
+    z_test, _ = vmap(mfg.encode)(test)
+    z_plot, _ = vmap(mfg.encode)(prescribed_measures(cfg))
 
-    # Reverse the DOP853 output so C[k] contains the coefficients at times[k].
-    C = vmap(u.compute_coefficients)(jnp.asarray(sol.y.T[::-1]))  # (N_times, Nm, Nx**2)
-    values = vmap(u.evaluate, in_axes=(0, None, None))(C, z_test, line)
-    surfaces = u.evaluate(C[0], z_plot, line)
-    return dict(values=np.asarray(values), times=times, line=np.asarray(line),
+    # Reverse the DOP853 output to increasing time order. Use the posterior
+    # at time zero for both the independent tests and the three plotted measures.
+    Y = jnp.asarray(sol.y.T[::-1])
+    u_0 = gp.update(Y[0])
+    surfaces = u_0.evaluate_grid(line, z_plot)
+    values = np.empty((len(times), cfg.N_test, len(line), len(line)))
+    values[0] = u_0.evaluate_grid(line, z_test)
+    predict = vmap(lambda y: gp.update(y).evaluate_grid(line, z_test))
+    values[1:] = predict(Y[1:])
+    return dict(values=values, times=times, line=np.asarray(line),
                 surfaces=np.asarray(surfaces))
 
 
-# %% Finite differences on a cell-centered square
+# %% Spatial discretization of the reference HJB and FP equations
 class FiniteDifferenceMFG:
-    """Coupled HJB-FP system with reflecting boundaries on [-radius, radius]^2."""
+    """Discretize the HJB-FP system with reflecting boundaries on a square.
+
+    Parameters
+    ----------
+    model : DisplacementMFG
+        Game costs and diffusion coefficient.
+    cfg : SimpleNamespace
+        Number of cells per coordinate and radii of the full and test squares.
+    """
 
     def __init__(self, model, cfg):
-        """Cache the grid, costs and Neumann spectrum. Each spatial field has shape (n, n)."""
         self.model = model
         self.n = cfg.Nx_FD
         self.h = 2 * cfg.radius / self.n
@@ -391,54 +778,121 @@ class FiniteDifferenceMFG:
         self.g_hat = self.C @ jnp.moveaxis(self.g, -1, 0) @ self.C.T  # (3, n, n)
 
     def running_cost(self, m):
-        """Return F(x,m) on the grid for density m (n, n), using a padded convolution."""
-        padded = jnp.fft.rfft2(m, s=(2*self.n, 2*self.n))
+        """Integrate the interaction potential against the density on the square.
+
+        Parameters
+        ----------
+        m : array_like, shape (n, n)
+            Density at the cell centers.
+
+        Returns
+        -------
+        F : jax.Array, shape (n, n)
+            Running cost at each cell center.
+        """
+        # F_i = running * h^2 sum_j phi(x_i - x_j) m_j.
+        # The factor h^2 is already included in phi_fft.
+        padded = jnp.fft.rfft2(m, s=(2 * self.n, 2 * self.n))
         integral = jnp.fft.irfft2(padded * self.phi_fft)
         return self.model.running * integral[:self.n, :self.n]
 
     def terminal_cost(self, m):
-        """Return G(x,m) (n, n). The cell area h^2 enters the integral of g once."""
+        """Evaluate the terminal cost on the reference grid.
+
+        Parameters
+        ----------
+        m : array_like, shape (n, n)
+            Density at the cell centers.
+
+        Returns
+        -------
+        G : jax.Array, shape (n, n)
+            Terminal cost at each cell center.
+        """
+        # int_g[l] approximates the integral of g_l against m.
         int_g = self.h**2 * jnp.einsum("ij,ijl->l", m, self.g)
         return self.model.terminal * (self.g @ int_g)
 
     def spatial_HJB(self, u):
-        """Discretize -nu Delta u + |grad u|^2/2 on one (n, n) time slice.
+        """Discretize the diffusion and quadratic Hamiltonian at one time.
 
-        Reflection across the cell faces gives u[-1] = u[0], u[-2] = u[1]
-        on the left, and similarly on the other three sides.
+        Parameters
+        ----------
+        u : array_like, shape (n, n)
+            Value function on the reference grid.
+
+        Returns
+        -------
+        jax.Array, shape (n, n)
+            Negative diffusion plus the upwind Hamiltonian, before subtracting the cost.
         """
+        # Reflect across each boundary face. The first axis of each neighbor
+        # array selects the coordinate direction, giving shape (2, n, n).
         padded = jnp.pad(u, 2, mode="symmetric")
         left = jnp.stack((padded[1:-3, 2:-2], padded[2:-2, 1:-3]))
         right = jnp.stack((padded[3:-1, 2:-2], padded[2:-2, 3:-1]))
         left2 = jnp.stack((padded[:-4, 2:-2], padded[2:-2, :-4]))
         right2 = jnp.stack((padded[4:, 2:-2], padded[2:-2, 4:]))
-        D_minus = (3*u - 4*left + left2) / (2*self.h)
-        D_plus = (-3*u + 4*right - right2) / (2*self.h)
-        lap = (left - 2*u + right) / self.h**2
+        D_minus = (3 * u - 4 * left + left2) / (2 * self.h)
+        D_plus = (-3 * u + 4 * right - right2) / (2 * self.h)
+        lap = (left - 2 * u + right) / self.h**2
         p = jnp.where(D_minus > 0, D_minus, 0.)
         q = jnp.where(D_plus < 0, D_plus, 0.)
         return jnp.sum(-self.model.nu * lap + 0.5 * (p**2 + q**2), axis=0)
 
     def spatial_HJB_FP(self, u, m):
-        """Return the HJB and FP spatial terms at one time, both of shape (n, n).
+        """Compute the spatial terms of both equations at one time.
 
-        The FP operator is the transpose of the linearized spatial HJB
-        operator applied to m. This includes the boundary stencil.
+        Parameters
+        ----------
+        u, m : array_like, shape (n, n)
+            Value function and density at the cell centers.
+
+        Returns
+        -------
+        HJB, FP : jax.Array, each of shape (n, n)
+            Spatial HJB term including the running cost, and the FP term.
         """
+        # Apply the transpose of the linearized HJB operator to m, including
+        # the reflected stencil at the boundary.
         HJB, transpose = jax.vjp(self.spatial_HJB, u)
         return HJB - self.running_cost(m), transpose(m)[0]
 
     def full_fields(self, Z, initial):
-        """Recover both fields (Nt+1, n, n) by imposing m^0 and u^Nt = G(.,m^Nt)."""
+        """Recover both fields by imposing the initial density and terminal cost.
+
+        Parameters
+        ----------
+        Z : array_like, shape (2, Nt, n, n)
+            For each of the Nt time steps, Z[0, k] stores u^k and Z[1, k] stores m^(k+1).
+        initial : array_like, shape (n, n)
+            Prescribed initial density.
+
+        Returns
+        -------
+        u, m : jax.Array, each of shape (Nt + 1, n, n)
+            Values and densities at all grid times, including both endpoints.
+        """
         u, m = Z
         return (jnp.concatenate((u, self.terminal_cost(m[-1])[None])),
                 jnp.concatenate((initial[None], m)))
 
     def HJB_FP(self, Z, initial, dt):
-        """Return the Crank-Nicolson residual, shape (2, Nt, n, n).
+        """Assemble one HJB and one FP residual per Crank-Nicolson time step.
 
-        Z[0,k] = u^k and Z[1,k] = m^(k+1). Each row k corresponds to
-        [t_k,t_(k+1)]. initial is the prescribed (n,n) density; dt is the step.
+        Parameters
+        ----------
+        Z : array_like, shape (2, Nt, n, n)
+            For each of the Nt time steps, Z[0, k] stores u^k and Z[1, k] stores m^(k+1).
+        initial : array_like, shape (n, n)
+            Prescribed initial density.
+        dt : float
+            Time step.
+
+        Returns
+        -------
+        jax.Array, shape (2, Nt, n, n)
+            Row k of each residual corresponds to the interval [t_k, t_(k+1)].
         """
         u, m = self.full_fields(Z, initial)
         HJB, FP = vmap(self.spatial_HJB_FP)(u, m)
@@ -447,34 +901,61 @@ class FiniteDifferenceMFG:
         return jnp.stack((backward, forward))
 
     def heat_preconditioner(self, rhs, dt):
-        """Apply the inverse diffusion preconditioner to rhs (2, Nt, n, n).
+        """Apply the inverse diffusion preconditioner to a Newton right-hand side.
 
-        The correction has the same shape. We retain the time differences,
-        the Neumann diffusion and the linear terminal coupling. The cosine
-        transform acts only in space, leaving the time axis unchanged.
+        Parameters
+        ----------
+        rhs : array_like, shape (2, Nt, n, n)
+            Right-hand sides of the HJB and FP equations, in that order.
+        dt : float
+            Time step.
+
+        Returns
+        -------
+        jax.Array, shape (2, Nt, n, n)
+            Corrections to u^0, ..., u^(Nt-1) and m^1, ..., m^Nt.
         """
+        # For each cosine mode, (1 + a) w_new = (1 - a) w_old + b,
+        # where a = dt * nu * lambda / 2 and lambda is an eigenvalue of -Delta_h.
         weight = 1 / (1 + 0.5 * dt * self.model.nu * self.neg_laplacian_eigenvalues)
 
-        def heat_step(previous, b):
-            current = (2 * weight - 1) * previous + weight * b
-            return current, current
+        def heat_step(w_old, b):
+            w_new = (2 * weight - 1) * w_old + weight * b
+            return w_new, w_new
 
         C = self.C
         rhs_u, rhs_m = C @ rhs @ C.T  # Each field has shape (Nt, n, n).
+
+        # Forward FP sweep with zero correction to the initial density.
         dm_T, dm = lax.scan(heat_step, jnp.zeros_like(rhs_m[0]), rhs_m)
 
         # Orthogonality gives <g_l, dm> = <g_hat_l, dm_hat>, so we can
         # apply the terminal condition directly in cosine coordinates.
         int_g = self.h**2 * jnp.einsum("lij,ij->l", self.g_hat, dm_T)  # (3,)
         du_T = self.model.terminal * jnp.einsum("l,lij->ij", int_g, self.g_hat)
+
+        # Backward HJB sweep from the linearized terminal cost.
         _, du = lax.scan(heat_step, du_T, rhs_u, reverse=True)
         return C.T @ jnp.stack((du, dm)) @ C
 
     def newton_direction(self, Z, initial, dt, residual):
-        """Solve DR(Z) delta = -R(Z) by preconditioned GMRES without forming DR.
+        """Solve DR(Z) delta = -R(Z) by left-preconditioned GMRES.
 
-        Z, residual and delta have shape (2, Nt, n, n). initial has shape (n, n).
-        The linear tolerance decreases with the scaled nonlinear residual.
+        Parameters
+        ----------
+        Z : array_like, shape (2, Nt, n, n)
+            For each of the Nt time steps, Z[0, k] stores u^k and Z[1, k] stores m^(k+1).
+        initial : array_like, shape (n, n)
+            Prescribed initial density.
+        dt : float
+            Time step.
+        residual : array_like, same shape as Z
+            Coupled HJB-FP residual R(Z).
+
+        Returns
+        -------
+        jax.Array, same shape as Z
+            Newton correction in the same order as Z.
         """
         # Since P is independent of Z, linearizing P^{-1} R gives P^{-1} DR.
         # Include the time sweeps in the linearization so JAX can transpose
@@ -498,7 +979,7 @@ class FiniteDifferenceMFG:
         return delta.reshape(Z.shape)
 
 
-# %% Coupled Newton iteration
+# %% Preconditioned Newton-GMRES iteration
 def solve_mfg(fd, initial, guess, dt, max_steps=18):
     """Solve the coupled equations by full Newton steps with preconditioned GMRES.
 
@@ -520,28 +1001,43 @@ def solve_mfg(fd, initial, guess, dt, max_steps=18):
     Z : jax.Array, shape (2, Nt, n, n)
         Last iterate.
     diagnostics : jax.Array, shape (N_diag,)
-        Scaled residual, maximum mass error and minimum cell mass, in order.
+        Scaled residual, maximum mass error and minimum density, in order.
     """
     def update(state):
-        iteration, Z, r = state
+        Z, r, iteration = state
         Z = Z + fd.newton_direction(Z, initial, dt, r)
-        return iteration + 1, Z, fd.HJB_FP(Z, initial, dt)
+        return Z, fd.HJB_FP(Z, initial, dt), iteration + 1
 
-    _, Z, r = lax.while_loop(
-        lambda state: (state[0] < max_steps) & (jnp.max(jnp.abs(state[2])) / dt >= cfg.tol),
-        update, (0, guess, fd.HJB_FP(guess, initial, dt)),
-    )
+    def unfinished(state):
+        _, r, iteration = state
+        return (iteration < max_steps) & (jnp.max(jnp.abs(r)) / dt >= cfg.tol)
+
+    Z, r, _ = lax.while_loop(unfinished, update, (guess, fd.HJB_FP(guess, initial, dt), 0))
+    err = jnp.max(jnp.abs(r)) / dt
     m = jnp.concatenate((initial[None], Z[1]))
-    mass = fd.h**2 * jnp.sum(m, axis=(1, 2))
-    diagnostics = jnp.array([jnp.max(jnp.abs(r))/dt, jnp.max(jnp.abs(mass-1)), fd.h**2*m.min()])
-    return Z, diagnostics
+    mass_error = jnp.max(jnp.abs(fd.h**2 * jnp.sum(m, axis=(1, 2)) - 1))
+    return Z, jnp.array([err, mass_error, jnp.min(m)])
 
 
+# %% Reference values
 def reference_value(fd, rho, k):
-    """Return the full initial value field (n,n) and diagnostics for one density.
+    """Solve the reference system for one initial time and measure.
 
-    The input rho is sampled at all FD centers. k indexes a comparison time
-    before T. The spatial restriction is applied only after solving the PDE.
+    Parameters
+    ----------
+    fd : FiniteDifferenceMFG
+        Spatial discretization on the full square.
+    rho : array_like, shape (n, n)
+        Initial density sampled at all cell centers, before normalization.
+    k : int
+        Index of the initial time in times, excluding the terminal time.
+
+    Returns
+    -------
+    values : jax.Array, shape (n, n)
+        Initial value function on the full square.
+    diagnostics : jax.Array, shape (N_diag,)
+        Residual, mass error and minimum density returned by solve_mfg.
     """
     initial = rho / (fd.h**2 * jnp.sum(rho))
     Nt = cfg.steps_per_interval * (len(times) - 1 - k)
@@ -558,11 +1054,15 @@ reference_value = jax.jit(reference_value, static_argnums=(0, 2))
 
 
 def solve_reference():
-    """Solve the HJB-FP system separately for each initial time and test measure.
+    """Compute reference values on the same test grid as the GP.
 
-    Return values (N_times, N_test, n, n) and the three surfaces (3, n, n)
-    at time zero. Here n counts the selected cell centers per coordinate.
-    No spatial interpolation is used. The solution at T is the terminal cost.
+    Returns
+    -------
+    dict
+        values has shape (N_times, N_test, Nx_test, Nx_test). The three surfaces
+        at time zero are stored separately. Each diagnostic row contains the time
+        and measure indices, scaled residual, mass error and minimum density.
+        At maturity the terminal cost gives the reference directly.
     """
     fd = FiniteDifferenceMFG(DisplacementMFG(cfg), cfg)
     test = sample_measure_coeffs(cfg.N_test, cfg.test_seed, cfg)
@@ -576,15 +1076,18 @@ def solve_reference():
         mass = fd.h**2 * jnp.sum(rho)
         if abs(float(mass) - 1) > 1.e-8:
             raise ValueError("Initial density is not resolved on the FD grid.")
-        if k == len(times)-1:
+        if k == len(times) - 1:
             return fd.terminal_cost(rho / mass)[indices]
         u, checks = reference_value(fd, rho, k)
         err, mass_error, minimum = np.asarray(checks)
-        if not (err < cfg.tol and mass_error <= 2.e-8 and minimum >= -1.e-11):
+        # Report the minimum density as in Section 3.2. The tolerance in this
+        # example is on cell mass, so multiply the density by the cell area.
+        if not (err < cfg.tol and mass_error <= 2e-8 and fd.h**2 * minimum >= -1e-11):
             raise RuntimeError(f"Reference solve failed at time {k}, measure {i}: {checks}")
         diagnostics.append([k, i, err, mass_error, minimum])
         return u[indices]
 
+    # Solve one system at a time so only one GMRES basis is stored.
     for i in range(cfg.N_test):
         measure = {key: value[i] for key, value in test.items()}
         rho = density(measure, fd.x)
@@ -596,35 +1099,67 @@ def solve_reference():
                 surfaces=surfaces, diagnostics=np.asarray(diagnostics))
 
 
-# %% Errors and Figure 3
+# %% Errors over the independent test measures
 def compute_errors(U_dagger, U_ref):
-    """Return relative L2 and maximum absolute errors over the independent tests.
+    """Compare GP and reference values over all test measures, times and states.
 
-    Both inputs have shape (N_times, N_test, n, n). Accumulate by time so
-    computing the norms does not allocate another full space-time array.
+    Parameters
+    ----------
+    U_dagger, U_ref : array_like, shape (N_times, N_test, Nx_test, Nx_test)
+        GP and reference values on the same grid, including maturity.
+
+    Returns
+    -------
+    E_rel, E_max : float
+        Relative L2 error as a ratio and maximum absolute difference.
     """
+    # Accumulate by time to avoid another full space-time array.
     squared_error = squared_reference = maximum = 0.
     for prediction, reference in zip(U_dagger, U_ref, strict=True):
         difference = jnp.asarray(prediction) - jnp.asarray(reference)
         squared_error += float(jnp.vdot(difference, difference))
         squared_reference += float(jnp.vdot(reference, reference))
         maximum = max(maximum, float(jnp.max(jnp.abs(difference))))
-    return np.sqrt(squared_error / squared_reference), maximum
+    E_rel = np.sqrt(squared_error / squared_reference)
+    return float(E_rel), maximum
 
 
 def save_results(gp, reference):
-    """Check the two grids and write the errors as a ratio and an absolute value."""
+    """Check the grids, print the errors and write errors.json.
+
+    Parameters
+    ----------
+    gp, reference : dict
+        Outputs of solve_master_equation and solve_reference.
+
+    Returns
+    -------
+    E_rel, E_max : float
+        Relative L2 error as a ratio and maximum absolute difference.
+    """
     for key in ("times", "line"):
         np.testing.assert_array_equal(gp[key], reference[key])
-    relative, maximum = compute_errors(gp["values"], reference["values"])
-    report = dict(relative=relative, maximum_absolute=maximum)
+    E_rel, E_max = compute_errors(gp["values"], reference["values"])
+    report = dict(relative=E_rel, maximum_absolute=E_max)
     (output / "errors.json").write_text(json.dumps(report, indent=2))
-    print(f"Relative L2 error: {relative:.8e}, maximum absolute error: {maximum:.8e}")
-    return relative, maximum
+    print(f"Relative L2 error: {E_rel:.8e}, maximum absolute error: {E_max:.8e}")
+    return E_rel, E_max
 
 
+# %% Figure 3
 def plot_results(prediction, truth):
-    """Plot the three densities, GP values and pointwise errors at t=0 on the same cells."""
+    """Plot the three prescribed measures and compare values at time zero.
+
+    Parameters
+    ----------
+    prediction, truth : dict
+        GP and reference results on the same grid.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        Each row shows the density, GP value and absolute difference.
+    """
     line = prediction["line"]
     X, Y = np.meshgrid(line, line, indexing="ij")
     rho = np.asarray(prescribed_densities(jnp.stack((X, Y), axis=-1), cfg.sigma_test))
@@ -635,7 +1170,7 @@ def plot_results(prediction, truth):
     fig = plt.figure(figsize=(12, 11), layout="constrained")
     for j, label in enumerate(("Central peak", "Two peaks", "Ring")):
         for col, field in enumerate((rho[j], gp[j])):
-            ax = fig.add_subplot(3, 3, 3*j+col+1, projection="3d")
+            ax = fig.add_subplot(3, 3, 3 * j + col + 1, projection="3d")
             ax.plot_surface(X, Y, field, cmap="viridis", vmin=0,
                             vmax=None if col == 0 else gp.max(), rstride=1, cstride=1,
                             rasterized=True)
@@ -644,7 +1179,7 @@ def plot_results(prediction, truth):
             ax.view_init(30, -58)
             if col:
                 ax.set_zlim(0, gp.max())
-        ax = fig.add_subplot(3, 3, 3*j+3)
+        ax = fig.add_subplot(3, 3, 3 * j + 3)
         image = ax.imshow(error[j].T, origin="lower", interpolation="nearest",
                           extent=(*bounds, *bounds), cmap="viridis", vmin=0)
         ax.set(xlabel=r"$x_1$", ylabel=r"$x_2$", title="Absolute difference")
