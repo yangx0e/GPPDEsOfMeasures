@@ -1049,7 +1049,8 @@ def plot_results(prediction, truth):
     """
     gp, reference = prediction["values"], truth["values"]
     x = prediction["x"]
-    T, K = cfg.T, len(times) - 1
+    times = prediction["times"]
+    dt = times[1] - times[0]
     line = np.linspace(0, 1, 301)
     test = sample_measure_coeffs(cfg.N_test, cfg.test_seed)[:3]
     rho = vmap(density, in_axes=(0, None))(test, jnp.asarray(line))
@@ -1072,9 +1073,10 @@ def plot_results(prediction, truth):
             interpolation="nearest",
             # Extend each spatial edge by half a grid cell to center the pixels
             # at the test points and at the repeated periodic endpoint x = 1.
-            extent=(-0.5 / len(x), 1 + 0.5 / len(x), -0.5 / K, T + 0.5 / K),
+            extent=(-0.5 / len(x), 1 + 0.5 / len(x), times[0] - dt / 2, times[-1] + dt / 2),
         )
-        ax.set(xlabel="x", ylabel="t", xlim=(0, 1), ylim=(0, T), title="Absolute difference")
+        ax.set(xlabel="x", ylabel="t", xlim=(0, 1), ylim=(times[0], times[-1]),
+               title="Absolute difference")
         fig.colorbar(im, ax=ax)
     fig.savefig(output / "figure2.pdf")
     return fig
